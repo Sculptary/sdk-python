@@ -25,6 +25,7 @@ from .client import (
     Repository,
     SculptaryError,
     _clean,
+    _write_all,
 )
 from .models import AssetComparison, Collection, Comment, GeometryComparison, SpatialAnchor, Visibility
 
@@ -68,15 +69,6 @@ def _page_error() -> SculptaryError:
 
 def _url_key(url: httpx.URL) -> tuple:
     return url.scheme, url.host, url.port, url.path, tuple(sorted(url.params.multi_items()))
-
-
-def _write_all(dest: BinaryIO, chunk: bytes) -> None:
-    remaining = memoryview(chunk)
-    while remaining:
-        written = dest.write(remaining)
-        if not isinstance(written, int) or not 0 < written <= len(remaining):
-            raise OSError("The destination stream did not accept the downloaded bytes.")
-        remaining = remaining[written:]
 
 
 async def _write(

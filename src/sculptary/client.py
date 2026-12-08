@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import os
+import stat
+import tempfile
 from collections.abc import Iterable, Iterator
+from contextlib import ExitStack
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, BinaryIO
@@ -257,7 +260,7 @@ class Contents(_Resource):
         return blob["content"]
 
     def download(self, full_name: str, path: str, dest: str | os.PathLike | BinaryIO, ref: str | None = None) -> int:
-        """Download a file (LFS content is resolved transparently). Returns bytes written."""
+        """Download Git or LFS content and return bytes written. Replace regular files only on success."""
         params = _clean(path=path, ref=ref, download="true")
         with self._c._http.stream("GET", f"/repos/{full_name}/raw", params=params, follow_redirects=True) as r:
             if r.status_code >= 400:
@@ -318,6 +321,7 @@ class Assets(_Resource):
                                params=_clean(path=path, base=base, head=head, base_path=base_path))
 
     def download_preview(self, full_name: str, asset: Asset, dest: str | os.PathLike | BinaryIO) -> int:
+        """Download a preview and return bytes written. Replace regular files only on success."""
         with self._c._http.stream("GET", f"/repos/{full_name}/assets/{asset.id}/preview", follow_redirects=True) as r:
             if r.status_code >= 400:
                 raise SculptaryError(r.status_code, "error", "preview not available")
@@ -388,15 +392,40 @@ def _clean(**kw: Any) -> dict[str, Any]:
     return {k: v for k, v in kw.items() if v is not None and v != ""}
 
 
+def _write_all(dest: BinaryIO, chunk: bytes) -> None:
+    remaining = memoryview(chunk)
+    while remaining:
+        written = dest.write(remaining)
+        if not isinstance(written, int) or not 0 < written <= len(remaining):
+            raise OSError("The destination stream did not accept the downloaded bytes.")
+        remaining = remaining[written:]
+
+
+def _write_chunks(chunks: Iterator[bytes], dest: BinaryIO) -> int:
+    count = 0
+    for chunk in chunks:
+        _write_all(dest, chunk)
+        count += len(chunk)
+    return count
+
+
 def _write(chunks: Iterator[bytes], dest: str | os.PathLike | BinaryIO) -> int:
-    n = 0
     if hasattr(dest, "write"):
-        for c in chunks:
-            dest.write(c)  # type: ignore[union-attr]
-            n += len(c)
-        return n
-    with open(dest, "wb") as f:  # type: ignore[arg-type]
-        for c in chunks:
-            f.write(c)
-            n += len(c)
-    return n
+        return _write_chunks(chunks, dest)
+    target = Path(dest).resolve()
+    try:
+        previous_mode = target.stat().st_mode
+    except FileNotFoundError:
+        previous_mode = None
+    if previous_mode is not None and not stat.S_ISREG(previous_mode):
+        with target.open("wb") as output:
+            return _write_chunks(chunks, output)
+    with ExitStack() as cleanup:
+        with tempfile.NamedTemporaryFile(dir=target.parent, prefix=".sculptary-", suffix=".part", delete=False) as output:
+            temporary = Path(output.name)
+            cleanup.callback(temporary.unlink, missing_ok=True)
+            count = _write_chunks(chunks, output)
+        if previous_mode is not None and os.name == "posix":
+            temporary.chmod(previous_mode & 0o777)
+        temporary.replace(target)
+        return count
