@@ -104,6 +104,15 @@ sdb.contents.download("northwind/medieval-castle", "models/castle.glb", "castle.
 sdb.releases.create(repo.full_name, "v1.0.0", name="First release")
 ```
 
+Synchronous model and preview downloads finish receiving the response in private temporary storage before
+updating a regular file. A network interruption preserves the previous contents. For an existing file,
+the SDK copies the completed download into the original open file, preserving its owner, access controls
+and links. Concurrent readers can see this local copy in progress, and a local disk error during the copy
+can leave a partial update. New files receive normal creation permissions. On POSIX filesystems without
+hard links the SDK also uses a local copy to publish a new file. If another process creates the destination
+during the transfer, the download raises `FileExistsError`. Passing an open stream writes directly to that
+stream as bytes arrive.
+
 Uploads made through the API become real Git commits; model files are stored with Git LFS. Errors raise
 `SculptaryError` subclasses (`NotFound`, `PermissionDenied`, `AuthenticationRequired`).
 

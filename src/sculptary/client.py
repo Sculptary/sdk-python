@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+import errno
 import os
+import shutil
+import stat
+import tempfile
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -257,7 +261,7 @@ class Contents(_Resource):
         return blob["content"]
 
     def download(self, full_name: str, path: str, dest: str | os.PathLike | BinaryIO, ref: str | None = None) -> int:
-        """Download a file (LFS content is resolved transparently). Returns bytes written."""
+        """Download Git or LFS content and return bytes written. Stage transfers to regular files."""
         params = _clean(path=path, ref=ref, download="true")
         with self._c._http.stream("GET", f"/repos/{full_name}/raw", params=params, follow_redirects=True) as r:
             if r.status_code >= 400:
@@ -318,6 +322,7 @@ class Assets(_Resource):
                                params=_clean(path=path, base=base, head=head, base_path=base_path))
 
     def download_preview(self, full_name: str, asset: Asset, dest: str | os.PathLike | BinaryIO) -> int:
+        """Download a preview and return bytes written. Stage transfers to regular files."""
         with self._c._http.stream("GET", f"/repos/{full_name}/assets/{asset.id}/preview", follow_redirects=True) as r:
             if r.status_code >= 400:
                 raise SculptaryError(r.status_code, "error", "preview not available")
@@ -388,15 +393,78 @@ def _clean(**kw: Any) -> dict[str, Any]:
     return {k: v for k, v in kw.items() if v is not None and v != ""}
 
 
+def _write_all(dest: BinaryIO, chunk: bytes) -> None:
+    remaining = memoryview(chunk)
+    while remaining:
+        written = dest.write(remaining)
+        if not isinstance(written, int) or not 0 < written <= len(remaining):
+            raise OSError("The destination stream did not accept the downloaded bytes.")
+        remaining = remaining[written:]
+
+
+def _write_chunks(chunks: Iterator[bytes], dest: BinaryIO) -> int:
+    count = 0
+    for chunk in chunks:
+        _write_all(dest, chunk)
+        count += len(chunk)
+    return count
+
+
+def _new_file_target(path: str) -> Path:
+    # Resolve existing directories strictly, including the parents of dangling
+    # symlink targets. Only the final filename is allowed to be missing.
+    seen = set()
+    while True:
+        parent, name = os.path.split(path)
+        if not name:
+            raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), path)
+        target = Path(os.path.realpath(parent or os.curdir, strict=True)) / name
+        if not target.is_symlink():
+            return target
+        if target in seen:
+            raise OSError(errno.ELOOP, os.strerror(errno.ELOOP), path)
+        seen.add(target)
+        path = os.path.join(target.parent, os.readlink(target))
+
+
 def _write(chunks: Iterator[bytes], dest: str | os.PathLike | BinaryIO) -> int:
-    n = 0
     if hasattr(dest, "write"):
-        for c in chunks:
-            dest.write(c)  # type: ignore[union-attr]
-            n += len(c)
-        return n
-    with open(dest, "wb") as f:  # type: ignore[arg-type]
-        for c in chunks:
-            f.write(c)
-            n += len(c)
-    return n
+        return _write_chunks(chunks, dest)
+    path = os.fspath(dest)
+    try:
+        # Ask the kernel for write access using the caller's original spelling.
+        # Omitting O_TRUNC preserves existing bytes until the complete transfer.
+        fd = os.open(path, os.O_WRONLY | getattr(os, "O_BINARY", 0))
+    except FileNotFoundError:
+        target = _new_file_target(path)
+    else:
+        with os.fdopen(fd, "wb") as existing:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                return _write_chunks(chunks, existing)
+            # Keep the original inode/file object, including its owner and ACL.
+            # A failed network read never reaches the local copy.
+            with tempfile.TemporaryFile() as staged:
+                count = _write_chunks(chunks, staged)
+                staged.seek(0)
+                shutil.copyfileobj(staged, existing)
+                existing.truncate()
+            return count
+    # A private directory keeps partial data inaccessible while normal file
+    # creation applies the caller's umask and the parent's inherited default ACL.
+    with tempfile.TemporaryDirectory(dir=target.parent, prefix=".sculptary-") as staging:
+        temporary = Path(staging) / "download"
+        with temporary.open("xb") as output:
+            count = _write_chunks(chunks, output)
+        # Publishing must never replace a different file created during transfer.
+        if os.name == "nt":
+            temporary.rename(target)  # Windows rename refuses an existing name.
+        else:
+            try:
+                os.link(temporary, target)
+            except OSError as error:
+                if error.errno not in {errno.EOPNOTSUPP, errno.ENOSYS, errno.EPERM}:
+                    raise
+                # Some mounted filesystems do not support hard links.
+                with temporary.open("rb") as source, target.open("xb") as output:
+                    shutil.copyfileobj(source, output)
+        return count
