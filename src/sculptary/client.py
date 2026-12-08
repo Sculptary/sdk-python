@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
+import errno
 import os
 import stat
 import tempfile
 from collections.abc import Iterable, Iterator
-from contextlib import ExitStack
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, BinaryIO
@@ -409,21 +409,45 @@ def _write_chunks(chunks: Iterator[bytes], dest: BinaryIO) -> int:
     return count
 
 
+def _new_file_target(path: str) -> Path:
+    # Resolve existing directories strictly, including the parents of dangling
+    # symlink targets. Only the final filename is allowed to be missing.
+    seen = set()
+    while True:
+        parent, name = os.path.split(path)
+        if not name:
+            raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), path)
+        target = Path(os.path.realpath(parent or os.curdir, strict=True)) / name
+        if not target.is_symlink():
+            return target
+        if target in seen:
+            raise OSError(errno.ELOOP, os.strerror(errno.ELOOP), path)
+        seen.add(target)
+        path = os.path.join(target.parent, os.readlink(target))
+
+
 def _write(chunks: Iterator[bytes], dest: str | os.PathLike | BinaryIO) -> int:
     if hasattr(dest, "write"):
         return _write_chunks(chunks, dest)
-    target = Path(dest).resolve()
+    path = os.fspath(dest)
     try:
-        previous_mode = target.stat().st_mode
+        # Ask the kernel for write access using the caller's original spelling.
+        # Omitting O_TRUNC preserves existing bytes until the complete transfer.
+        fd = os.open(path, os.O_WRONLY | getattr(os, "O_BINARY", 0))
     except FileNotFoundError:
+        target = _new_file_target(path)
         previous_mode = None
-    if previous_mode is not None and not stat.S_ISREG(previous_mode):
-        with target.open("wb") as output:
-            return _write_chunks(chunks, output)
-    with ExitStack() as cleanup:
-        with tempfile.NamedTemporaryFile(dir=target.parent, prefix=".sculptary-", suffix=".part", delete=False) as output:
-            temporary = Path(output.name)
-            cleanup.callback(temporary.unlink, missing_ok=True)
+    else:
+        with os.fdopen(fd, "wb") as existing:
+            previous_mode = os.fstat(fd).st_mode
+            if not stat.S_ISREG(previous_mode):
+                return _write_chunks(chunks, existing)
+            target = Path(os.path.realpath(path, strict=True))
+    # A private directory keeps partial data inaccessible while normal file
+    # creation applies the caller's umask and the parent's inherited default ACL.
+    with tempfile.TemporaryDirectory(dir=target.parent, prefix=".sculptary-") as staging:
+        temporary = Path(staging) / "download"
+        with temporary.open("xb") as output:
             count = _write_chunks(chunks, output)
         if previous_mode is not None and os.name == "posix":
             temporary.chmod(previous_mode & 0o777)

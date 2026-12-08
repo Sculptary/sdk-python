@@ -89,3 +89,64 @@ def test_download_to_named_pipe_preserves_the_pipe(download, tmp_path):
         assert download(httpx.Response(200, content=b"model"), target) == 5
         assert reader.read() == b"model"
     assert target.is_fifo()
+
+
+@pytest.mark.skipif(os.name != "posix" or getattr(os, "geteuid", lambda: 0)() == 0, reason="requires an unprivileged POSIX user")
+def test_read_only_destination_is_preserved(download, tmp_path):
+    target = tmp_path / "locked"
+    target.write_bytes(b"original")
+    target.chmod(0o444)
+    with pytest.raises(PermissionError):
+        download(httpx.Response(200, content=b"new"), target)
+    assert target.read_bytes() == b"original"
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX pathname resolution")
+@pytest.mark.parametrize("spelling", ["model/", "missing/../model", ""])
+def test_invalid_path_spelling_cannot_overwrite_file(download, tmp_path, monkeypatch, spelling):
+    monkeypatch.chdir(tmp_path)
+    target = tmp_path / "model"
+    target.write_bytes(b"original")
+    with pytest.raises(OSError):
+        download(httpx.Response(200, content=b"new"), spelling)
+    assert target.read_bytes() == b"original"
+    assert list(tmp_path.iterdir()) == [target]
+
+
+@pytest.mark.skipif(os.name != "posix", reason="uses POSIX creation permissions")
+def test_new_file_matches_normal_creation_permissions(download, tmp_path):
+    reference = tmp_path / "reference"
+    reference.touch(mode=0o666)
+    target = tmp_path / "model"
+
+    class ObserveStaging(httpx.SyncByteStream):
+        def __iter__(self):
+            yield b"part one"
+            assert not target.exists()
+            stage, = tmp_path.glob(".sculptary-*")
+            assert stage.is_dir() and stage.stat().st_mode & 0o077 == 0
+            yield b"part two"
+
+    download(httpx.Response(200, stream=ObserveStaging()), target)
+    assert stat.S_IMODE(target.stat().st_mode) == stat.S_IMODE(reference.stat().st_mode)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="uses POSIX hard links")
+def test_only_the_requested_hard_link_changes(download, tmp_path):
+    target = tmp_path / "model"
+    target.write_bytes(b"old")
+    other = tmp_path / "other"
+    os.link(target, other)
+    download(httpx.Response(200, content=b"new"), target)
+    assert target.read_bytes() == b"new"
+    assert other.read_bytes() == b"old"
+
+
+@pytest.mark.skipif(os.name != "posix", reason="uses POSIX symbolic links")
+def test_download_can_create_a_dangling_link_target(download, tmp_path):
+    target = tmp_path / "target"
+    link = tmp_path / "link"
+    link.symlink_to(target.name)
+    download(httpx.Response(200, content=b"new"), link)
+    assert link.is_symlink()
+    assert target.read_bytes() == b"new"

@@ -104,6 +104,12 @@ sdb.contents.download("northwind/medieval-castle", "models/castle.glb", "castle.
 sdb.releases.create(repo.full_name, "v1.0.0", name="First release")
 ```
 
+Synchronous model and preview downloads check write access to an existing file before transferring data.
+They stage regular files privately in the destination directory and replace the requested name on success.
+A symbolic link continues to point to its target. Other hard links to the old file keep their original
+contents. On POSIX, new files receive normal creation permissions and replacements retain the original
+read, write and execute permission bits. Passing an open stream writes directly to that stream.
+
 Uploads made through the API become real Git commits; model files are stored with Git LFS. Errors raise
 `SculptaryError` subclasses (`NotFound`, `PermissionDenied`, `AuthenticationRequired`).
 
