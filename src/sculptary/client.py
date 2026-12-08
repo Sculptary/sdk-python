@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import errno
 import os
+import shutil
 import stat
 import tempfile
 from collections.abc import Iterable, Iterator
@@ -260,7 +261,7 @@ class Contents(_Resource):
         return blob["content"]
 
     def download(self, full_name: str, path: str, dest: str | os.PathLike | BinaryIO, ref: str | None = None) -> int:
-        """Download Git or LFS content and return bytes written. Replace regular files only on success."""
+        """Download Git or LFS content and return bytes written. Stage transfers to regular files."""
         params = _clean(path=path, ref=ref, download="true")
         with self._c._http.stream("GET", f"/repos/{full_name}/raw", params=params, follow_redirects=True) as r:
             if r.status_code >= 400:
@@ -321,7 +322,7 @@ class Assets(_Resource):
                                params=_clean(path=path, base=base, head=head, base_path=base_path))
 
     def download_preview(self, full_name: str, asset: Asset, dest: str | os.PathLike | BinaryIO) -> int:
-        """Download a preview and return bytes written. Replace regular files only on success."""
+        """Download a preview and return bytes written. Stage transfers to regular files."""
         with self._c._http.stream("GET", f"/repos/{full_name}/assets/{asset.id}/preview", follow_redirects=True) as r:
             if r.status_code >= 400:
                 raise SculptaryError(r.status_code, "error", "preview not available")
@@ -436,20 +437,34 @@ def _write(chunks: Iterator[bytes], dest: str | os.PathLike | BinaryIO) -> int:
         fd = os.open(path, os.O_WRONLY | getattr(os, "O_BINARY", 0))
     except FileNotFoundError:
         target = _new_file_target(path)
-        previous_mode = None
     else:
         with os.fdopen(fd, "wb") as existing:
-            previous_mode = os.fstat(fd).st_mode
-            if not stat.S_ISREG(previous_mode):
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
                 return _write_chunks(chunks, existing)
-            target = Path(os.path.realpath(path, strict=True))
+            # Keep the original inode/file object, including its owner and ACL.
+            # A failed network read never reaches the local copy.
+            with tempfile.TemporaryFile() as staged:
+                count = _write_chunks(chunks, staged)
+                staged.seek(0)
+                shutil.copyfileobj(staged, existing)
+                existing.truncate()
+            return count
     # A private directory keeps partial data inaccessible while normal file
     # creation applies the caller's umask and the parent's inherited default ACL.
     with tempfile.TemporaryDirectory(dir=target.parent, prefix=".sculptary-") as staging:
         temporary = Path(staging) / "download"
         with temporary.open("xb") as output:
             count = _write_chunks(chunks, output)
-        if previous_mode is not None and os.name == "posix":
-            temporary.chmod(previous_mode & 0o777)
-        temporary.replace(target)
+        # Publishing must never replace a different file created during transfer.
+        if os.name == "nt":
+            temporary.rename(target)  # Windows rename refuses an existing name.
+        else:
+            try:
+                os.link(temporary, target)
+            except OSError as error:
+                if error.errno not in {errno.EOPNOTSUPP, errno.ENOSYS, errno.EPERM}:
+                    raise
+                # Some mounted filesystems do not support hard links.
+                with temporary.open("rb") as source, target.open("xb") as output:
+                    shutil.copyfileobj(source, output)
         return count
